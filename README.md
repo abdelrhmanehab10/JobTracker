@@ -37,9 +37,12 @@ Open dashboard: `http://127.0.0.1:47391/dashboard`
 ## API quick reference
 
 - `GET /health`
-- `GET /api/v1/summary?from=<iso>&to=<iso>&groupBy=app|title|idle`
+- `GET /api/v1/summary?from=<iso>&to=<iso>&groupBy=app|title|idle|category`
 - `GET /api/v1/timeline?from=<iso>&to=<iso>&bucketMinutes=15`
 - `GET /api/v1/recent`
+- `GET /api/v1/categories`
+- `POST /api/v1/categories` body `{ "name": "Client A", "matchAny": ["jira", "clienta.com"] }`
+- `DELETE /api/v1/categories/{name}`
 - `POST /api/v1/private-mode` body `{ "enabled": true|false }`
 - `POST /api/v1/export` body `{ "format": "json|csv", "fromUtc": null, "toUtc": null }`
 - `POST /api/v1/import` body `{ "path": "D:\\path\\events.json" }`
@@ -58,6 +61,7 @@ Defaults:
 - `privateMode`: false
 - `excludedApps`: []
 - `redactTitlePatterns`: []
+- `categories`: []
 
 ## Browser extension (optional)
 

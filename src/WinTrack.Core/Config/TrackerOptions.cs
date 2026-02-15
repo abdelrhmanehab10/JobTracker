@@ -10,4 +10,5 @@ public sealed class TrackerOptions
     public bool PrivateMode { get; set; } = false;
     public List<string> ExcludedApps { get; set; } = [];
     public List<string> RedactTitlePatterns { get; set; } = [];
+    public List<CategoryRule> Categories { get; set; } = [];
 }

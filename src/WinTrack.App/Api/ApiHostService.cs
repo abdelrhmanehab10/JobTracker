@@ -61,7 +61,7 @@ public sealed class ApiHostService : IHostedService
             DateTimeOffset to = ParseDate(req.Query["to"], DateTimeOffset.UtcNow);
             string groupBy = string.IsNullOrWhiteSpace(req.Query["groupBy"]) ? "app" : req.Query["groupBy"].ToString();
 
-            var rows = await _store.QuerySummaryAsync(from, to, groupBy, ct);
+            var rows = await _store.QuerySummaryAsync(from, to, groupBy, _options.Current.Categories, ct);
             return Results.Ok(rows);
         });
 
@@ -76,9 +76,66 @@ public sealed class ApiHostService : IHostedService
 
         _app.MapGet("/api/v1/recent", () => Results.Ok(_runtime.Recent().TakeLast(200)));
 
+        _app.MapGet("/api/v1/categories", () =>
+        {
+            var categories = _options.Current.Categories
+                .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            return Results.Ok(categories);
+        });
+
+        _app.MapPost("/api/v1/categories", async (CategoryUpsertRequest payload, CancellationToken ct) =>
+        {
+            string name = (payload.Name ?? string.Empty).Trim();
+            string[] patterns = (payload.MatchAny ?? [])
+                .Select(x => (x ?? string.Empty).Trim())
+                .Where(x => !string.IsNullOrWhiteSpace(x))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(50)
+                .ToArray();
+
+            if (string.IsNullOrWhiteSpace(name) || patterns.Length == 0)
+            {
+                return Results.BadRequest(new { error = "name and at least one keyword are required" });
+            }
+
+            TrackerOptions next = CloneOptions(_options.Current);
+            int existingIndex = next.Categories.FindIndex(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+            CategoryRule rule = new()
+            {
+                Name = name,
+                MatchAny = patterns.ToList()
+            };
+
+            if (existingIndex >= 0)
+            {
+                next.Categories[existingIndex] = rule;
+            }
+            else
+            {
+                next.Categories.Add(rule);
+            }
+
+            await _options.SaveAsync(next, ct);
+            return Results.Ok(next.Categories.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase));
+        });
+
+        _app.MapDelete("/api/v1/categories/{name}", async (string name, CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return Results.BadRequest(new { error = "name is required" });
+            }
+
+            TrackerOptions next = CloneOptions(_options.Current);
+            next.Categories.RemoveAll(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+            await _options.SaveAsync(next, ct);
+            return Results.Ok(next.Categories.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase));
+        });
+
         _app.MapPost("/api/v1/private-mode", async (PrivateModeRequest payload, CancellationToken ct) =>
         {
-            TrackerOptions next = _options.Current;
+            TrackerOptions next = CloneOptions(_options.Current);
             next.PrivateMode = payload.Enabled;
             _runtime.PrivateMode = payload.Enabled;
             await _options.SaveAsync(next, ct);
@@ -165,6 +222,28 @@ public sealed class ApiHostService : IHostedService
         return fallback;
     }
 
+    private static TrackerOptions CloneOptions(TrackerOptions source)
+    {
+        return new TrackerOptions
+        {
+            HeartbeatSeconds = source.HeartbeatSeconds,
+            PollSeconds = source.PollSeconds,
+            IdleThresholdSeconds = source.IdleThresholdSeconds,
+            BrowserCollectorEnabled = source.BrowserCollectorEnabled,
+            BrowserCollectorToken = source.BrowserCollectorToken,
+            PrivateMode = source.PrivateMode,
+            ExcludedApps = source.ExcludedApps.ToList(),
+            RedactTitlePatterns = source.RedactTitlePatterns.ToList(),
+            Categories = source.Categories
+                .Select(c => new CategoryRule
+                {
+                    Name = c.Name,
+                    MatchAny = c.MatchAny.ToList()
+                })
+                .ToList()
+        };
+    }
+
     private const string DashboardHtml = """
 <!doctype html>
 <html lang='en'>
@@ -176,37 +255,155 @@ body{font-family:Segoe UI,Arial,sans-serif;margin:24px;background:#f6f8fb;color:
 h1{margin:0 0 12px 0}
 .row{display:flex;gap:12px;align-items:center;margin-bottom:16px}
 button{padding:8px 12px;border:1px solid #d1d5db;background:#fff;border-radius:8px;cursor:pointer}
+input[type="date"]{padding:8px;border:1px solid #d1d5db;background:#fff;border-radius:8px}
+input[type="text"]{padding:8px;border:1px solid #d1d5db;background:#fff;border-radius:8px}
 .card{background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:12px;margin:10px 0}
 table{width:100%;border-collapse:collapse}
 th,td{text-align:left;padding:8px;border-bottom:1px solid #eef2f7}
 .small{font-size:12px;color:#64748b}
+.category-row{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+.tag{display:inline-block;padding:3px 8px;border:1px solid #d1d5db;border-radius:999px;margin-right:6px;background:#f8fafc}
 </style>
 </head>
 <body>
 <h1>WinTrack</h1>
 <div class='row'>
+<label for='fromDate'>From</label>
+<input id='fromDate' type='date'/>
+<label for='toDate'>To</label>
+<input id='toDate' type='date'/>
+<button onclick='applyFilter()'>Apply Filter</button>
+<button onclick='resetFilter()'>Reset</button>
 <button onclick='loadSummary("app")'>By App</button>
 <button onclick='loadSummary("title")'>By Title</button>
+<button onclick='loadSummary("category")'>By Category</button>
 <button onclick='togglePrivate()'>Toggle Private</button>
 <button onclick='exportJson()'>Export JSON</button>
 </div>
 <div class='card'>
-<div class='small'>Range: Today (UTC)</div>
-<table id='summary'><thead><tr><th>Label</th><th>Hours</th></tr></thead><tbody></tbody></table>
+<div><strong>Categories</strong></div>
+<div class='small'>Use keywords to merge related tabs/windows under one job category.</div>
+<div class='category-row'>
+  <input id='categoryName' type='text' placeholder='Category name (e.g. Client A)'/>
+  <input id='categoryKeywords' type='text' placeholder='Keywords, comma separated (e.g. jira, clienta.com, proposal)' style='min-width:340px'/>
+  <button onclick='saveCategory()'>Save Category</button>
+</div>
+<table id='categories'><thead><tr><th>Name</th><th>Keywords</th><th>Action</th></tr></thead><tbody></tbody></table>
+</div>
+<div class='card'>
+<div class='small' id='rangeText'>Range: Today</div>
+<table id='summary'><thead><tr><th>Label</th><th>Duration</th></tr></thead><tbody></tbody></table>
 </div>
 <script>
+let currentGroupBy = 'app';
+
+function setDefaultDates(){
+  const now = new Date();
+  const today = now.toISOString().slice(0,10);
+  document.getElementById('fromDate').value = today;
+  document.getElementById('toDate').value = today;
+}
+
+function getRange(){
+  const fromValue = document.getElementById('fromDate').value;
+  const toValue = document.getElementById('toDate').value;
+  const from = fromValue ? new Date(`${fromValue}T00:00:00`) : new Date();
+  const to = toValue ? new Date(`${toValue}T23:59:59.999`) : new Date();
+  return { from, to };
+}
+
+function updateRangeText(from, to){
+  const text = `Range: ${from.toLocaleDateString()} to ${to.toLocaleDateString()}`;
+  document.getElementById('rangeText').textContent = text;
+}
+
+function formatDuration(totalSeconds){
+  const seconds = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remainingSeconds = seconds % 60;
+  return `${String(hours).padStart(2,'0')}:${String(minutes).padStart(2,'0')}:${String(remainingSeconds).padStart(2,'0')}`;
+}
+
+function escapeHtml(raw){
+  return String(raw ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+async function loadCategories(){
+  const resp = await fetch('/api/v1/categories');
+  const data = await resp.json();
+  const body = document.querySelector('#categories tbody');
+  body.innerHTML = '';
+  for(const category of data){
+    const tr = document.createElement('tr');
+    const keywords = (category.matchAny || []).map(x => `<span class="tag">${escapeHtml(x)}</span>`).join('');
+    tr.innerHTML = `<td>${escapeHtml(category.name)}</td><td>${keywords}</td><td><button onclick='deleteCategory(${JSON.stringify(category.name)})'>Delete</button></td>`;
+    body.appendChild(tr);
+  }
+}
+
+async function saveCategory(){
+  const name = document.getElementById('categoryName').value.trim();
+  const keywordsRaw = document.getElementById('categoryKeywords').value;
+  const matchAny = keywordsRaw.split(',').map(x => x.trim()).filter(x => x.length > 0);
+  if(!name || matchAny.length === 0){
+    alert('Enter category name and at least one keyword.');
+    return;
+  }
+
+  await fetch('/api/v1/categories', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ name, matchAny })
+  });
+
+  document.getElementById('categoryName').value = '';
+  document.getElementById('categoryKeywords').value = '';
+  await loadCategories();
+  if(currentGroupBy === 'category'){
+    await loadSummary();
+  }
+}
+
+async function deleteCategory(name){
+  await fetch(`/api/v1/categories/${encodeURIComponent(name)}`, { method: 'DELETE' });
+  await loadCategories();
+  if(currentGroupBy === 'category'){
+    await loadSummary();
+  }
+}
+
 async function loadSummary(groupBy){
-  const from = new Date(); from.setUTCHours(0,0,0,0);
-  const resp = await fetch(`/api/v1/summary?from=${encodeURIComponent(from.toISOString())}&to=${encodeURIComponent(new Date().toISOString())}&groupBy=${groupBy}`);
+  if(groupBy){
+    currentGroupBy = groupBy;
+  }
+  const { from, to } = getRange();
+  updateRangeText(from, to);
+  const resp = await fetch(`/api/v1/summary?from=${encodeURIComponent(from.toISOString())}&to=${encodeURIComponent(to.toISOString())}&groupBy=${currentGroupBy}`);
   const data = await resp.json();
   const body = document.querySelector('#summary tbody');
   body.innerHTML='';
   for(const row of data.slice(0,50)){
     const tr=document.createElement('tr');
-    tr.innerHTML = `<td>${row.label}</td><td>${(row.seconds/3600).toFixed(2)}</td>`;
+    tr.innerHTML = `<td>${row.label}</td><td>${formatDuration(row.seconds)}</td>`;
     body.appendChild(tr);
   }
 }
+
+function applyFilter(){
+  loadSummary();
+}
+
+function resetFilter(){
+  setDefaultDates();
+  loadSummary();
+}
+
 async function togglePrivate(){
   await fetch('/api/v1/private-mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:true})});
   alert('Private mode enabled from dashboard endpoint. Use tray menu to disable quickly.');
@@ -216,6 +413,8 @@ async function exportJson(){
   const data = await resp.json();
   alert('Exported: ' + data.path);
 }
+setDefaultDates();
+loadCategories();
 loadSummary('app');
 </script>
 </body>
@@ -225,5 +424,6 @@ loadSummary('app');
     public sealed record PrivateModeRequest(bool Enabled);
     public sealed record ExportRequest(string Format, DateTimeOffset? FromUtc, DateTimeOffset? ToUtc);
     public sealed record ImportRequest(string Path);
+    public sealed record CategoryUpsertRequest(string Name, string[] MatchAny);
 }
 

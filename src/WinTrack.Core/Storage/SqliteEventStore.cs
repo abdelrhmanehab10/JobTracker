@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using WinTrack.Core.Config;
 using WinTrack.Core.Models;
 
 namespace WinTrack.Core.Storage;
@@ -140,7 +141,7 @@ INSERT OR IGNORE INTO events (
         await tx.CommitAsync(cancellationToken);
     }
 
-    public async Task<IReadOnlyList<SummaryRow>> QuerySummaryAsync(DateTimeOffset fromUtc, DateTimeOffset toUtc, string groupBy, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<SummaryRow>> QuerySummaryAsync(DateTimeOffset fromUtc, DateTimeOffset toUtc, string groupBy, IReadOnlyList<CategoryRule>? categories, CancellationToken cancellationToken)
     {
         List<ActivityEvent> events = await ReadEventsUntilAsync(toUtc, cancellationToken);
         List<(ActivityEvent Event, double Seconds)> intervals = BuildDurations(events, fromUtc, toUtc);
@@ -148,6 +149,7 @@ INSERT OR IGNORE INTO events (
         IEnumerable<IGrouping<string, (ActivityEvent Event, double Seconds)>> grouped = groupBy.ToLowerInvariant() switch
         {
             "title" => intervals.GroupBy(x => NormalizeTitleLabel(x.Event.WindowTitle)),
+            "category" => intervals.GroupBy(x => ResolveCategoryLabel(x.Event, categories)),
             "idle" => intervals.GroupBy(x => x.Event.IsIdle ? "Idle" : "Active"),
             _ => intervals.GroupBy(x => NormalizeAppLabel(x.Event.AppName))
         };
@@ -360,5 +362,56 @@ ORDER BY ts_utc_ms ASC;
     private static string NormalizeAppLabel(string? app)
     {
         return string.IsNullOrWhiteSpace(app) ? "<unknown-app>" : app.Trim();
+    }
+
+    private static string ResolveCategoryLabel(ActivityEvent evt, IReadOnlyList<CategoryRule>? categories)
+    {
+        if (categories is null || categories.Count == 0)
+        {
+            return "Uncategorized";
+        }
+
+        var haystack = new List<string>(4)
+        {
+            evt.AppName ?? string.Empty,
+            evt.WindowTitle ?? string.Empty
+        };
+
+        if (evt.Payload is not null)
+        {
+            if (evt.Payload.TryGetValue("domain", out string? domain) && !string.IsNullOrWhiteSpace(domain))
+            {
+                haystack.Add(domain);
+            }
+
+            if (evt.Payload.TryGetValue("url", out string? url) && !string.IsNullOrWhiteSpace(url))
+            {
+                haystack.Add(url);
+            }
+        }
+
+        foreach (CategoryRule rule in categories)
+        {
+            if (string.IsNullOrWhiteSpace(rule.Name) || rule.MatchAny.Count == 0)
+            {
+                continue;
+            }
+
+            foreach (string pattern in rule.MatchAny)
+            {
+                if (string.IsNullOrWhiteSpace(pattern))
+                {
+                    continue;
+                }
+
+                bool matched = haystack.Any(text => text.Contains(pattern, StringComparison.OrdinalIgnoreCase));
+                if (matched)
+                {
+                    return rule.Name.Trim();
+                }
+            }
+        }
+
+        return "Uncategorized";
     }
 }
