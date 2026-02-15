@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "WinTrack Browser Watcher",
+  "description": "Sends active tab metadata to local WinTrack collector.",
+  "version": "0.1.0",
+  "permissions": ["tabs", "storage"],
+  "host_permissions": ["http://127.0.0.1:47391/*"],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "action": {
+    "default_title": "WinTrack Browser Watcher"
+  }
+}

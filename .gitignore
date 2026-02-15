@@ -1,0 +1,12 @@
+bin/
+obj/
+.dotnet/
+.nuget/
+.runtime-data/
+.runtime-data-sqlite/
+publish/
+build-*.log
+restore-*.log
+*.db
+*.db-shm
+*.db-wal
