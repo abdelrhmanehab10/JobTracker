@@ -120,6 +120,47 @@ public sealed class ApiHostService : IHostedService
             return Results.Ok(next.Categories.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase));
         });
 
+        _app.MapPut("/api/v1/categories/{name}", async (string name, CategoryUpsertRequest payload, CancellationToken ct) =>
+        {
+            string currentName = (name ?? string.Empty).Trim();
+            string nextName = (payload.Name ?? string.Empty).Trim();
+            string[] patterns = (payload.MatchAny ?? [])
+                .Select(x => (x ?? string.Empty).Trim())
+                .Where(x => !string.IsNullOrWhiteSpace(x))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(50)
+                .ToArray();
+
+            if (string.IsNullOrWhiteSpace(currentName) || string.IsNullOrWhiteSpace(nextName) || patterns.Length == 0)
+            {
+                return Results.BadRequest(new { error = "name and at least one keyword are required" });
+            }
+
+            TrackerOptions next = CloneOptions(_options.Current);
+            int existingIndex = next.Categories.FindIndex(x => string.Equals(x.Name, currentName, StringComparison.OrdinalIgnoreCase));
+            if (existingIndex < 0)
+            {
+                return Results.NotFound(new { error = "category not found" });
+            }
+
+            bool renameConflicts = next.Categories.Any(x =>
+                !string.Equals(x.Name, currentName, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(x.Name, nextName, StringComparison.OrdinalIgnoreCase));
+            if (renameConflicts)
+            {
+                return Results.Conflict(new { error = "a category with this name already exists" });
+            }
+
+            next.Categories[existingIndex] = new CategoryRule
+            {
+                Name = nextName,
+                MatchAny = patterns.ToList()
+            };
+
+            await _options.SaveAsync(next, ct);
+            return Results.Ok(next.Categories.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase));
+        });
+
         _app.MapDelete("/api/v1/categories/{name}", async (string name, CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(name))
@@ -286,7 +327,8 @@ th,td{text-align:left;padding:8px;border-bottom:1px solid #eef2f7}
 <div class='category-row'>
   <input id='categoryName' type='text' placeholder='Category name (e.g. Client A)'/>
   <input id='categoryKeywords' type='text' placeholder='Keywords, comma separated (e.g. jira, clienta.com, proposal)' style='min-width:340px'/>
-  <button onclick='saveCategory()'>Save Category</button>
+  <button id='saveCategoryButton' onclick='saveCategory()'>Save Category</button>
+  <button id='cancelCategoryButton' onclick='cancelEditCategory()' style='display:none'>Cancel</button>
 </div>
 <table id='categories'><thead><tr><th>Name</th><th>Keywords</th><th>Action</th></tr></thead><tbody></tbody></table>
 </div>
@@ -296,12 +338,13 @@ th,td{text-align:left;padding:8px;border-bottom:1px solid #eef2f7}
 </div>
 <script>
 let currentGroupBy = 'app';
+let editingCategoryOriginalName = null;
 
 function setDefaultDates(){
   const now = new Date();
-  const today = now.toISOString().slice(0,10);
-  document.getElementById('fromDate').value = today;
-  document.getElementById('toDate').value = today;
+  const localIsoDate = new Date(now.getTime() - (now.getTimezoneOffset() * 60000)).toISOString().slice(0,10);
+  document.getElementById('fromDate').value = localIsoDate;
+  document.getElementById('toDate').value = localIsoDate;
 }
 
 function getRange(){
@@ -342,9 +385,31 @@ async function loadCategories(){
   for(const category of data){
     const tr = document.createElement('tr');
     const keywords = (category.matchAny || []).map(x => `<span class="tag">${escapeHtml(x)}</span>`).join('');
-    tr.innerHTML = `<td>${escapeHtml(category.name)}</td><td>${keywords}</td><td><button onclick='deleteCategory(${JSON.stringify(category.name)})'>Delete</button></td>`;
+    tr.innerHTML = `<td>${escapeHtml(category.name)}</td><td>${keywords}</td><td><button onclick='startEditCategory(${JSON.stringify(category.name)}, ${JSON.stringify(category.matchAny || [])})'>Edit</button> <button onclick='deleteCategory(${JSON.stringify(category.name)})'>Delete</button></td>`;
     body.appendChild(tr);
   }
+}
+
+function updateCategoryFormState(){
+  const saveButton = document.getElementById('saveCategoryButton');
+  const cancelButton = document.getElementById('cancelCategoryButton');
+  const isEditing = editingCategoryOriginalName !== null;
+  saveButton.textContent = isEditing ? 'Update Category' : 'Save Category';
+  cancelButton.style.display = isEditing ? '' : 'none';
+}
+
+function startEditCategory(name, matchAny){
+  editingCategoryOriginalName = (name ?? '').trim();
+  document.getElementById('categoryName').value = editingCategoryOriginalName;
+  document.getElementById('categoryKeywords').value = (matchAny || []).join(', ');
+  updateCategoryFormState();
+}
+
+function cancelEditCategory(){
+  editingCategoryOriginalName = null;
+  document.getElementById('categoryName').value = '';
+  document.getElementById('categoryKeywords').value = '';
+  updateCategoryFormState();
 }
 
 async function saveCategory(){
@@ -356,14 +421,24 @@ async function saveCategory(){
     return;
   }
 
-  await fetch('/api/v1/categories', {
-    method: 'POST',
+  const isEditing = editingCategoryOriginalName !== null;
+  const route = isEditing
+    ? `/api/v1/categories/${encodeURIComponent(editingCategoryOriginalName)}`
+    : '/api/v1/categories';
+  const method = isEditing ? 'PUT' : 'POST';
+
+  const resp = await fetch(route, {
+    method,
     headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ name, matchAny })
   });
+  if(!resp.ok){
+    const errorText = await resp.text();
+    alert('Unable to save category: ' + errorText);
+    return;
+  }
 
-  document.getElementById('categoryName').value = '';
-  document.getElementById('categoryKeywords').value = '';
+  cancelEditCategory();
   await loadCategories();
   if(currentGroupBy === 'category'){
     await loadSummary();
@@ -372,6 +447,9 @@ async function saveCategory(){
 
 async function deleteCategory(name){
   await fetch(`/api/v1/categories/${encodeURIComponent(name)}`, { method: 'DELETE' });
+  if(editingCategoryOriginalName && editingCategoryOriginalName.toLowerCase() === String(name).toLowerCase()){
+    cancelEditCategory();
+  }
   await loadCategories();
   if(currentGroupBy === 'category'){
     await loadSummary();
@@ -401,7 +479,8 @@ function applyFilter(){
 
 function resetFilter(){
   setDefaultDates();
-  loadSummary();
+  currentGroupBy = 'app';
+  loadSummary('app');
 }
 
 async function togglePrivate(){
@@ -415,6 +494,7 @@ async function exportJson(){
 }
 setDefaultDates();
 loadCategories();
+updateCategoryFormState();
 loadSummary('app');
 </script>
 </body>

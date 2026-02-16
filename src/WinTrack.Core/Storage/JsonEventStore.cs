@@ -207,6 +207,7 @@ public sealed class JsonEventStore : IEventStore
 
     private static List<(ActivityEvent Event, double Seconds)> BuildDurations(List<ActivityEvent> events, DateTimeOffset fromUtc, DateTimeOffset toUtc)
     {
+        const int MaxSampleSeconds = 5;
         List<(ActivityEvent Event, double Seconds)> result = [];
         if (events.Count == 0 || toUtc <= fromUtc)
         {
@@ -217,7 +218,12 @@ public sealed class JsonEventStore : IEventStore
         {
             ActivityEvent current = events[i];
             DateTimeOffset start = current.TimestampUtc < fromUtc ? fromUtc : current.TimestampUtc;
-            DateTimeOffset end = i + 1 < events.Count ? events[i + 1].TimestampUtc : current.TimestampUtc.AddSeconds(5);
+            DateTimeOffset nextTimestamp = i + 1 < events.Count
+                ? events[i + 1].TimestampUtc
+                : current.TimestampUtc.AddSeconds(MaxSampleSeconds);
+            DateTimeOffset end = nextTimestamp > current.TimestampUtc.AddSeconds(MaxSampleSeconds)
+                ? current.TimestampUtc.AddSeconds(MaxSampleSeconds)
+                : nextTimestamp;
             if (end > toUtc)
             {
                 end = toUtc;
